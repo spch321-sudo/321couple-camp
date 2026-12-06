@@ -3542,31 +3542,85 @@ if('serviceWorker' in navigator){
 
   /* ---------- 小智對話 ---------- */
   function api(){ return XZ_ENDPOINT; }
+  /* ---------- 小智回答：逐字顯示（串流，-st1205）：Worker 回 text/event-stream 就邊收邊畫；回 JSON 就照舊一次顯示 ---------- */
+  var XZ_STREAM_OK=typeof ReadableStream==="function"&&typeof TextDecoder==="function"&&typeof Response!=="undefined"&&"body" in Response.prototype&&typeof AbortController!=="undefined";
+  function readSSE(res,onDelta,idleMs,ac){
+    var rd=res.body.getReader(),dec=new TextDecoder("utf-8"),buf="",out="",stop="",err="",cut=false,idle=0;
+    function arm(){ clearTimeout(idle); idle=setTimeout(function(){ try{ac.abort();}catch(e){} },idleMs); }
+    function eat(blk){ blk.split(/\r?\n/).forEach(function(line){
+      if(line.indexOf("data:")!==0) return;
+      var j; try{ j=JSON.parse(line.slice(5).trim()); }catch(e){ return; } if(!j) return;
+      if(j.type==="content_block_delta"&&j.delta&&j.delta.type==="text_delta"&&j.delta.text){ out+=j.delta.text; if(onDelta) onDelta(out); }
+      else if(j.type==="message_delta"&&j.delta&&j.delta.stop_reason) stop=j.delta.stop_reason;
+      else if(j.type==="error") err=(j.error&&j.error.message)||"stream error";
+    }); }
+    arm();
+    function pump(){ return rd.read().then(function(x){
+      if(x.done) return; arm(); buf+=dec.decode(x.value,{stream:true});
+      var k; while((k=buf.search(/\r?\n\r?\n/))>=0){ var blk=buf.slice(0,k); buf=buf.slice(k).replace(/^\r?\n\r?\n/,""); eat(blk); }
+      return pump();
+    }); }
+    return pump().then(function(){ if(buf.trim()) eat(buf); },function(){ cut=true; }).then(function(){ clearTimeout(idle); return {out:out,stop:stop,err:err,cut:cut}; });
+  }
+  var _ub0=window.UPD321_BUSY; window.UPD321_BUSY=function(){ try{ if(window.__xzStreaming) return true; }catch(e){} return _ub0?_ub0():false; };
   function callXZ(){
     try{ XZ2.collapse(); }catch(_){}
     st.busy=true; render();
     var msgs=st.msgs.map(function(m){ return {role:m.role,content:m.text}; });
     var ctrl=null, timer=null;
     try{ ctrl=new AbortController(); timer=setTimeout(function(){ try{ctrl.abort();}catch(_){} },90000); }catch(_){}
-    function post(ms){ return fetch(api(),{method:"POST",headers:{"Content-Type":"application/json"},signal:ctrl?ctrl.signal:undefined,
-      body:JSON.stringify({model:XZ_MODEL,max_tokens:XZ2.maxTokens(),system:XZ_SYS+XZ2.sysExtra(),messages:ms})}).then(function(r){ return r.json(); }); }
+    var noStream=false, LV={shown:false,timer:0,txt:"",any:false}; window.__xzStreaming=true;
+    function streamMsg(){ for(var i=st.msgs.length-1;i>=0;i--) if(st.msgs[i].stream) return st.msgs[i]; return null; }
+    function keepDraw(){ var b=document.getElementById("xz-body"),y=b?b.scrollTop:0; render(); var b2=document.getElementById("xz-body"); if(b2) b2.scrollTop=y; }
+    /* 第一個字到才整頁重畫一次（「思想中」換成回答），之後只更新這一則的內文，約每 100 毫秒一次 */
+    function live(base,part){
+      var txt=base?XZ2.join(base,part):part; LV.txt=txt;
+      var m=streamMsg();
+      if(!m){ m={role:"assistant",text:txt,stream:true}; st.msgs.push(m); } else m.text=txt;
+      if(!LV.shown){
+        var first=!LV.any; LV.shown=true; LV.any=true;
+        if(first){ render(); setTimeout(function(){ var el=document.getElementById("xz-stream"); if(el&&el.scrollIntoView){ try{ el.scrollIntoView({block:"start"}); }catch(e){} } },80); } else keepDraw();
+        return;
+      }
+      if(LV.timer) return;
+      LV.timer=setTimeout(function(){ LV.timer=0; var el=document.getElementById("xz-stream"); if(el) el.textContent=LV.txt; },100);
+    }
+    function post(ms,onDelta){
+      var want=!!onDelta&&XZ_STREAM_OK&&!noStream&&!!ctrl;
+      var body={model:XZ_MODEL,max_tokens:XZ2.maxTokens(),system:XZ_SYS+XZ2.sysExtra(),messages:ms}; if(want) body.stream=true;
+      return fetch(api(),{method:"POST",headers:{"Content-Type":"application/json"},signal:ctrl?ctrl.signal:undefined,body:JSON.stringify(body)}).then(function(r){
+        var ct=(r.headers&&r.headers.get&&r.headers.get("content-type"))||"";
+        if(want&&r.ok&&/text\/event-stream/i.test(ct)&&r.body&&r.body.getReader){
+          if(timer){ clearTimeout(timer); timer=0; }   /* 已經開始收字，改由「閒置 30 秒」把關 */
+          return readSSE(r,onDelta,30000,ctrl).then(function(g){
+            if(!g.out){ noStream=true; return post(ms); }   /* 空串流：改用非串流再試一次 */
+            return {content:[{type:"text",text:g.out}],stop_reason:(g.cut||g.err)?"max_tokens":(g.stop||"")};   /* 中途斷線：當作被截斷，交給「接著寫完」 */
+          });
+        }
+        return r.json();
+      }); }
     function txt(d){ var t=""; try{ if(d&&d.content&&d.content.length){ t=d.content.filter(function(x){return x.type==="text";}).map(function(x){return x.text;}).join("\n"); }
              else if(typeof d.text==="string"){ t=d.text; } else if(d.reply){ t=d.reply; } }catch(_){} return t; }
     function more(acc,d,k){
       var stp=(d&&(d.stop_reason||d.finish_reason))||"";
       if(k>=4||!acc||!XZ2.truncated(acc,stp)) return Promise.resolve(acc);
       var ms=msgs.concat([{role:"assistant",content:acc},{role:"user",content:XZ2.contAsk()}]);
-      return post(ms).then(function(d2){ var t2=txt(d2).trim(); if(!t2) return acc; return more(XZ2.join(acc,t2),d2,k+1); }).catch(function(){ return acc; });
+      clearTimeout(LV.timer); LV.timer=0; LV.shown=false;
+      return post(ms,function(p){ live(acc,p); }).then(function(d2){ var t2=txt(d2).trim(); if(!t2) return acc; return more(XZ2.join(acc,t2),d2,k+1); }).catch(function(){ return acc; });
     }
-    post(msgs)
+    post(msgs,function(p){ live("",p); })
       .then(function(d){ return more(txt(d).trim(),d,0); })
       .then(function(text){
         if(timer) clearTimeout(timer);
+        clearTimeout(LV.timer); LV.timer=0; window.__xzStreaming=false;
         if(!text) text=UI.noans;
-        st.msgs.push({role:"assistant",text:text}); st.busy=false; render(); scrollBtm();
+        var sm=streamMsg(); if(sm){ sm.text=text; delete sm.stream; } else st.msgs.push({role:"assistant",text:text});
+        st.busy=false; if(LV.any) keepDraw(); else { render(); scrollBtm(); }
       })
       .catch(function(){ if(timer) clearTimeout(timer);
-        st.msgs.push({role:"assistant",text:UI.offline}); st.busy=false; render(); scrollBtm(); });
+        clearTimeout(LV.timer); LV.timer=0; window.__xzStreaming=false;
+        var sm=streamMsg(); if(sm&&sm.text){ delete sm.stream; } else { if(sm) st.msgs.splice(st.msgs.indexOf(sm),1); st.msgs.push({role:"assistant",text:UI.offline}); }
+        st.busy=false; render(); scrollBtm(); });
   }
   window.xzAsk=function(t){ if(st.busy||!t) return; st.topic=-1; st.msgs.push({role:"user",text:t}); render(); scrollBtm(); callXZ(); };
   /* XZM 掛鉤（-xzm1103）：供 xzm.js 讀取小智對話狀態 */
@@ -3611,6 +3665,7 @@ if('serviceWorker' in navigator){
     if(m.role==="user") return '<div class="xz-msg u"><div class="xz-mava">🙂</div><div class="xz-b">'+esc(m.text)+'</div></div>';
     var txt=m.text||"";
     var shown = m.col ? (txt.length>56? txt.slice(0,56)+"…" : txt) : txt;
+    if(m.stream) return '<div class="xz-msg a"><div class="xz-mava">✨</div><div style="min-width:0;flex:1"><div class="xz-b" id="xz-stream">'+esc(txt)+'</div></div></div>';
     var tools='<div class="xz-tools">'+speakBtn(txt)
       +'<button class="xz-tb" onclick="xzCol('+idx+')">'+(m.col?"⌄ "+esc(UI.expand):"⌃ "+esc(UI.collapse))+'</button>'
       +'<button class="xz-tb'+(m.fav?" on":"")+'" onclick="xzFav('+idx+')">'+(m.fav?"★ "+esc(UI.faved):"☆ "+esc(UI.fav))+'</button>'
@@ -3646,7 +3701,7 @@ if('serviceWorker' in navigator){
       +'<span style="margin-left:auto;display:flex;gap:6px;align-items:center"><button class="xz-star" style="margin-left:0;font-weight:800" onclick="xzFs()" aria-label="Aa">A</button><button class="xz-star" style="margin-left:0" onclick="xzShowFavs()">★'+(nfav?'<i>'+nfav+'</i>':'')+'</button></span></div>';
     var body="";
     st.msgs.forEach(function(m,i){ body+=msgHTML(m,i); });
-    if(st.busy) body+='<div class="xz-typing">✨ '+esc(UI.typing)+'</div>';
+    if(st.busy&&!(st.msgs.length&&st.msgs[st.msgs.length-1].stream)) body+='<div class="xz-typing">✨ '+esc(UI.typing)+'</div>';
     var cats='<div class="xz-cats">'+XZ_TOPICS.map(function(t,ci){ return '<button class="xz-cat'+(st.topic===ci?' active':'')+'" onclick="xzTopic('+ci+')">'+esc(t.c)+'</button>'; }).join("")+'</div>';
     var quicks="";
     if(st.topic>=0&&XZ_TOPICS[st.topic]){
@@ -4129,8 +4184,8 @@ if('serviceWorker' in navigator){
 </script>
 <script src="xzm.js?v=xzm1103"></script>
 <script>try{XZM.install(XZM.preset.cc());}catch(e){}</script>
-<script>var APPVER="v24-up1103-xz1103-xzm1103";window.UPD321_VER=APPVER;window.UPD321_PFX=["cc321-", "couples-321-v23"];</script>
-<script src="upd321.js?v=v24-up1103-xz1103-xzm1103"></script>
+<script>var APPVER="v24-up1103-xz1103-xzm1103-st1205";window.UPD321_VER=APPVER;window.UPD321_PFX=["cc321-", "couples-321-v23"];</script>
+<script src="upd321.js?v=v24-up1103-xz1103-xzm1103-st1205"></script>
 <script>UPD321.mountWhen("#page-us","end");</script>
 </body>
 </html>
